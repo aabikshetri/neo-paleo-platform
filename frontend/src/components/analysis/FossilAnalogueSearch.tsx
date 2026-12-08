@@ -1,4 +1,5 @@
 import FossilDepthResults from "./FossilDepthResults";
+import { encodeCsv, fossilThresholds } from "./fossilResults";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -7,9 +8,6 @@ import {
   getTaxaBySamples,
   type AnalogueResult,
 } from "../../api/taxa";
-
-const categories = ["excellent", "very_good", "good", "possible", "poor"] as const;
-const categoryLabels = ["Excellent", "Very good", "Good", "Possible", "Poor"];
 
 type SampleRow = { sampleid?: number | null };
 type AgeValue = { oldest: string; median: string; youngest: string };
@@ -146,40 +144,45 @@ export default function FossilAnalogueSearch({ rows, selectionToken }: {
 }) {
   const ids = useMemo(() => rows.flatMap((row) => row.sampleid == null ? [] : [row.sampleid]), [rows]);
   const [fossil, setFossil] = useState<FossilFile | null>(null);
-  const [selectedSample, setSelectedSample] = useState("");
   const [ageModel, setAgeModel] = useState("");
-  const [showAbsentTaxa, setShowAbsentTaxa] = useState(false);
   const [modernTaxa, setModernTaxa] = useState<string[]>([]);
   const [mappings, setMappings] = useState<Record<string, string[]>>({});
   const [error, setError] = useState("");
   const [loadingTaxa, setLoadingTaxa] = useState(false);
   const [comparing, setComparing] = useState(false);
-  const [storedResult, setResult] = useState<AnalogueResult | null>(null);
 
   const [storedCoreResults, setCoreResults] = useState<Array<{ sample: FossilSample; result: AnalogueResult }>>([]);
   const context = JSON.stringify([ids, selectionToken, mappings, fossil?.name]);
   const [resultContext, setResultContext] = useState("");
   const comparisonController = useRef<AbortController | null>(null);
   useEffect(() => () => comparisonController.current?.abort(), [context]);
-  const result = resultContext === context ? storedResult : null;
   const coreResults = resultContext === context ? storedCoreResults : [];
 
-  const sample = fossil?.samples.find((item) => item.key === selectedSample) ?? fossil?.samples[0] ?? null;
-  const mappedComposition = useMemo(() => {
-    if (!sample || !fossil) return [];
-    return fossil.taxa.filter(taxon => mappings[taxon]?.length).map(taxon => ({
-      taxon, percentage: sample.percentages[taxon], modern_taxa: mappings[taxon],
-    }));
-  }, [fossil, mappings, sample]);
-  const mappedTotal = mappedComposition.reduce((sum, item) => sum + item.percentage, 0);
+  const frequencies = useMemo(() => Object.fromEntries(
+    (fossil?.taxa ?? []).map(taxon => [
+      taxon, fossil?.samples.filter(sample => sample.counts[taxon] > 0).length ?? 0,
+    ]),
+  ), [fossil]);
+  const mappedTaxa = (fossil?.taxa ?? []).filter(taxon => mappings[taxon]?.length);
+  const hasMappedAbundance = mappedTaxa.some(taxon => frequencies[taxon] > 0);
+
+  const harmonizationCsv = useMemo(() => {
+    if (!fossil) return "";
+    const maxLinks = Math.max(0, ...Object.values(mappings).map(names => names.length));
+    const columns = Array.from({ length: maxLinks }, (_, index) => index);
+    const csv = encodeCsv([
+      ["Fossil TEAM taxon", ...columns.map(index => `Modern taxon ${index + 1}`)],
+      ...fossil.taxa.map(taxon => [taxon, ...columns.map(index => mappings[taxon]?.[index])]),
+    ]);
+    return `data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`;
+  }, [fossil, mappings]);
 
   async function loadFile(file: File) {
     setError("");
-    setResult(null);
     setCoreResults([]);
+    setLoadingTaxa(true);
     try {
       const parsed = parseFossilFile(file.name, await file.text());
-      setLoadingTaxa(true);
       const taxaRows = await getTaxaBySamples(ids, "taxon", 1000, selectionToken);
       const available: string[] = Array.from(new Set(
         (taxaRows as Array<{ lumped_taxon: string }>).map((row) => String(row.lumped_taxon))
@@ -194,7 +197,6 @@ export default function FossilAnalogueSearch({ rows, selectionToken }: {
         return [taxon, names];
       })));
       setFossil(parsed);
-      setSelectedSample(parsed.samples[0]?.key ?? "");
       setAgeModel(parsed.ageModels[0] ?? "");
     } catch (uploadError) {
       setFossil(null);
@@ -204,24 +206,23 @@ export default function FossilAnalogueSearch({ rows, selectionToken }: {
     }
   }
 
-  async function compare(wholeCore = false) {
-    if (!sample || !fossil) return;
+  async function compare() {
+    if (!fossil || !hasMappedAbundance) return;
     const controller = new AbortController();
     comparisonController.current = controller;
     setResultContext(context);
     setComparing(true);
     setError("");
-    setResult(null);
     setCoreResults([]);
     const completed: Array<{ sample: FossilSample; result: AnalogueResult }> = [];
     try {
-      const samples = wholeCore ? [...fossil.samples].sort((a, b) => {
+      const samples = [...fossil.samples].sort((a, b) => {
         const aDepth = a.depth.trim() ? Number(a.depth) : NaN;
         const bDepth = b.depth.trim() ? Number(b.depth) : NaN;
         return (Number.isFinite(aDepth) ? aDepth : Infinity) - (Number.isFinite(bDepth) ? bDepth : Infinity);
-      }) : [sample];
+      });
       for (const coreSample of samples) {
-        const composition = fossil.taxa.filter(taxon => mappings[taxon]?.length).map(taxon => ({
+        const composition = mappedTaxa.map(taxon => ({
           taxon, percentage: coreSample.percentages[taxon], modern_taxa: mappings[taxon],
         }));
         const comparison = composition.some(item => item.percentage > 0)
@@ -229,8 +230,7 @@ export default function FossilAnalogueSearch({ rows, selectionToken }: {
           : { error: "No mapped positive abundance", matches: [] };
         completed.push({ sample: coreSample, result: comparison });
       }
-      if (wholeCore) setCoreResults(completed);
-      else setResult(completed[0].result);
+      if (!controller.signal.aborted) setCoreResults(completed);
     } catch {
       if (!controller.signal.aborted) setError("The comparison could not be completed. Please run it again.");
     } finally {
@@ -238,15 +238,14 @@ export default function FossilAnalogueSearch({ rows, selectionToken }: {
     }
   }
 
-  const age = sample?.ages[ageModel];
   return (
     <section>
       <fieldset disabled={comparing} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       <h2>Fossil-to-modern analogue comparison</h2>
-      <p>Upload a Neotoma Explorer CSV, harmonize its TEAM taxa, and compare individual fossil samples or the entire core with the currently filtered modern dataset.</p>
+      <p>Upload a Neotoma Explorer CSV, harmonize its TEAM taxa, and compare the entire core with the currently filtered modern dataset.</p>
       <label style={{ display: "block", marginTop: "16px" }}>
         <span style={{ display: "block", marginBottom: "5px", fontWeight: 600 }}>Neotoma fossil CSV</span>
-        <input type="file" accept=".csv,text/csv" onChange={(event) => {
+        <input type="file" disabled={loadingTaxa} accept=".csv,text/csv" onChange={(event) => {
           const file = event.target.files?.[0];
           if (file) void loadFile(file);
         }} />
@@ -254,102 +253,61 @@ export default function FossilAnalogueSearch({ rows, selectionToken }: {
       {loadingTaxa && <p style={{ marginTop: "12px" }}>Reading fossil samples and loading modern taxa…</p>}
       {error && <p style={{ marginTop: "12px", color: "#dc2626" }}>{error}</p>}
 
-      {fossil && sample && (
+      {fossil && (
         <>
           <div className="fossil-summary">
             <span><strong>{fossil.samples.length}</strong> core samples</span>
             <span><strong>{fossil.taxa.length}</strong> TEAM taxa</span>
             <span><strong>{modernTaxa.length}</strong> modern taxa available</span>
           </div>
-          <div className="fossil-controls">
-            <label>Core sample
-              <select value={sample.key} onChange={(event) => { setSelectedSample(event.target.value); setResult(null); }}>
-                {fossil.samples.map((item) => <option key={item.key} value={item.key}>Depth {item.depth || "—"} cm · Sample {item.sampleId}</option>)}
-              </select>
-            </label>
+          {fossil.ageModels.length > 0 && <div className="fossil-controls">
             <label>Age-depth model
               <select value={ageModel} onChange={(event) => setAgeModel(event.target.value)}>
                 {fossil.ageModels.map((model) => <option key={model}>{model}</option>)}
               </select>
             </label>
-            <span className="fossil-age"><strong>Age:</strong> {age ? `${age.oldest} / ${age.median} / ${age.youngest}` : "—"}<small>oldest / median / youngest</small></span>
-            <span><strong>TEAM count:</strong> {sample.total.toLocaleString()}</span>
-          </div>
+          </div>}
 
           <h3>Taxonomic harmonizer</h3>
           <p>Select one or more equivalent modern names for each fossil TEAM taxon. Selected modern abundances are summed into one group before comparison. Name matches are suggested initially; review and add variants such as species and species-type where appropriate. Each modern name can belong to only one fossil group.</p>
-          <label style={{ display: "flex", gap: 8, alignItems: "center", margin: "12px 0" }}>
-            <input type="checkbox" checked={showAbsentTaxa} onChange={event => setShowAbsentTaxa(event.target.checked)} />
-            Show taxa with zero count in this sample
-          </label>
-          <p>{fossil.taxa.filter(taxon => sample.counts[taxon] > 0).length} of {fossil.taxa.length} core taxa present in this sample. Mappings are retained for every depth.</p>
+          <p>Frequency is the number of core samples in which the taxon is present.</p>
+          <a href={harmonizationCsv} download={`${fossil.name.replace(/\.csv$/i, "")}-harmonization.csv`}>Download harmonization CSV</a>
           <div className="fossil-harmonizer">
             <table className="analysis-table">
-              <thead><tr><th>Fossil TEAM taxon</th><th>Count</th><th>Percent</th><th>Linked modern taxa</th></tr></thead>
-              <tbody>{fossil.taxa.filter(taxon => showAbsentTaxa || sample.counts[taxon] > 0).map((taxon) => (
+              <thead><tr><th>Fossil TEAM taxon</th><th>Frequency</th><th>Linked modern taxa</th></tr></thead>
+              <tbody>{fossil.taxa.map(taxon => (
                 <tr key={taxon}>
                   <td>{taxon}</td>
-                  <td>{sample.counts[taxon] || 0}</td>
-                  <td>{sample.percentages[taxon].toFixed(2)}%</td>
+                  <td>{frequencies[taxon]}</td>
                   <td><ModernTaxaPicker taxon={taxon} taxa={modernTaxa} selected={mappings[taxon] ?? []} mappings={mappings}
-                    onChange={names => {
-                      setMappings(current => ({ ...current, [taxon]: names }));
-                      setResult(null);
-                    }} /></td>
+                    onChange={names => setMappings(current => ({ ...current, [taxon]: names }))} /></td>
                 </tr>
               ))}</tbody>
             </table>
           </div>
           <div className="fossil-compare-actions">
-            <span>{Object.values(mappings).filter(names => names.length > 0).length} of {fossil.taxa.length} taxa mapped · {mappedTotal.toFixed(1)}% of this sample represented</span>
-            <button type="button" disabled={comparing || mappedTotal === 0} onClick={() => void compare()}>
-              {comparing ? "Comparing…" : "Compare with filtered modern samples"}
+            <span>{mappedTaxa.length} of {fossil.taxa.length} taxa mapped</span>
+            <button type="button" disabled={comparing || loadingTaxa || !hasMappedAbundance} onClick={() => void compare()}>
+              {comparing ? "Comparing samples…" : "Compare entire core"}
             </button>
           </div>
-
-          <button type="button" disabled={comparing || !Object.values(mappings).some(names => names.length > 0)} onClick={() => void compare(true)}>
-            {comparing ? "Comparing samples…" : "Compare entire core by depth"}
-          </button>
-          <p>Booth et al. (2025): Excellent &lt;0.30; Very good 0.30–&lt;0.38; Good 0.38–0.45; Possible &gt;0.45–0.54; Poor &gt;0.54. Counts include all eligible modern samples, not just the ten closest matches.</p>
+          <p>Cumulative Bray–Curtis thresholds (Booth et al. 2025). {fossilThresholds.map(
+            ({ label, cutoff }) => `${label} <${cutoff}`,
+          ).join(" · ")}. Counts cover all eligible modern samples.</p>
           {coreResults.length > 0 && <div style={{ overflowX: "auto", marginTop: 18 }}>
             <h3>Modern analogue quality down-core — top 10</h3>
-            <p>Ranked by the number of Excellent + Very good + Good modern matches, highest first. Ties use shallower depth first. Plots and CSV downloads include all core depths.</p>
-            <table className="analysis-table"><thead><tr><th>Depth (cm)</th><th>Sample</th><th>Median age</th>{categoryLabels.map(label => <th key={label}>{label}</th>)}</tr></thead>
+            <p>Ranked by the number of Good-or-better modern matches, highest first. Ties use shallower depth first. Plots and CSV downloads include all core depths.</p>
+            <table className="analysis-table"><thead><tr><th>Depth (cm)</th><th>Sample</th><th>Median age</th>{fossilThresholds.map(({ key, label }) => <th key={key}>{label}</th>)}</tr></thead>
               <tbody>{[...coreResults].filter(row => !row.result.error && row.result.category_counts).sort((a, b) => {
-                const count = (row: typeof a) => ["excellent", "very_good", "good"].reduce((sum, category) => sum + (row.result.category_counts?.[category] ?? 0), 0);
+                const count = (row: typeof a) => row.result.category_counts?.good ?? 0;
                 return count(b) - count(a) || Number(a.sample.depth) - Number(b.sample.depth);
               }).slice(0, 10).map(({ sample: item, result: comparison }) => <tr key={item.key}>
                 <td>{item.depth || "—"}</td><td>{item.sampleId}</td><td>{item.ages[ageModel]?.median ?? "—"}</td>
-                {comparison.error ? <td colSpan={5}>{comparison.error}</td> : <>
-                  {categories.map(category => <td key={category}>{comparison.category_counts?.[category] ?? "—"}</td>)}
-                </>}
+                {fossilThresholds.map(({ key }) => <td key={key}>{comparison.category_counts?.[key] ?? "—"}</td>)}
               </tr>)}</tbody>
             </table>
           </div>}
-          {coreResults.length > 0 && <FossilDepthResults results={coreResults} samples={fossil.samples} taxa={fossil.taxa} ageModel={ageModel} fileName={fossil.name} />}
-          {result?.error && <p style={{ marginTop: "14px" }}>{result.error}</p>}
-          {result && !result.error && (
-            <div style={{ marginTop: "18px" }}>
-              <h3>Closest modern analogues</h3>
-              {result.category_counts ? <p>{categories.flatMap((category, index) => {
-                const count = result.category_counts?.[category] ?? 0;
-                return count > 0 ? [`${categoryLabels[index]}: ${count.toLocaleString()}`] : [];
-              }).join(" · ")}</p>
-                : <p>Category counts are unavailable from the running backend. Restart the backend with the updated code and run the comparison again.</p>}
-              <p>{result.method}. Compared with {result.candidate_count?.toLocaleString()} eligible modern samples.</p>
-              <div style={{ overflowX: "auto", marginTop: "10px" }}><table className="analysis-table">
-                <thead><tr><th>Rank</th><th>Modern site and sample</th><th>Dissimilarity</th><th>Class</th><th>Environment</th><th>Shared taxa</th></tr></thead>
-                <tbody>{result.matches.map((match, index) => <tr key={match.sampleid}>
-                  <td>{index + 1}</td>
-                  <td>{match.sitename || "Unknown site"}<br /><small>Sample {match.sampleid}</small></td>
-                  <td>{match.bray_curtis.toFixed(3)}</td><td>{match.analogue_class.replace("_", " ")}</td>
-                  <td>pH {match.pH == null ? "—" : match.pH.toFixed(2)}<br />WTD {match.water_table_depth == null ? "—" : match.water_table_depth.toFixed(1)} {match.water_table_depth_units || ""}</td>
-                  <td>{match.shared_taxa.join(", ") || "—"}</td>
-                </tr>)}</tbody>
-              </table></div>
-              <p style={{ marginTop: "10px", opacity: 0.75 }}>Taxonomic mappings and analogue interpretations require expert review.</p>
-            </div>
-          )}
+          {coreResults.length > 0 && <FossilDepthResults results={coreResults} taxa={fossil.taxa} ageModel={ageModel} fileName={fossil.name} />}
         </>
       )}
       </fieldset>

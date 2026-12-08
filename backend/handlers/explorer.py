@@ -565,17 +565,18 @@ def modern_analogues(request: AnalogueRequest):
     }
 
 
-def fossil_analogue_class(distance: float) -> str:
-    """Non-overlapping Booth et al. (2025) categories supplied by collaborators."""
-    if distance < 0.30:
-        return "excellent"
-    if distance < 0.38:
-        return "very_good"
-    if distance <= 0.45:
-        return "good"
-    if distance <= 0.54:
-        return "possible"
-    return "poor"
+FOSSIL_ANALOGUE_THRESHOLDS = (
+    ("excellent", 0.30),
+    ("very_good", 0.38),
+    ("good", 0.45),
+    ("possible", 0.54),
+)
+
+
+def fossil_analogue_class(distance: float) -> str | None:
+    """Return the strongest fossil analogue threshold met by a match."""
+    return next((category for category, threshold in FOSSIL_ANALOGUE_THRESHOLDS
+                 if distance < threshold), None)
 
 
 def fossil_modern_analogues(request: FossilAnalogueRequest):
@@ -628,7 +629,12 @@ def fossil_modern_analogues(request: FossilAnalogueRequest):
         return {"error": "No filtered modern samples have usable mapped composition.", "matches": []}
 
     distances = matrix.sub(target, axis="columns").abs().sum(axis=1) / 200
-    best = distances.nsmallest(max(1, min(request.limit, 25)))
+    category_counts = {
+        category: int((distances < threshold).sum())
+        for category, threshold in FOSSIL_ANALOGUE_THRESHOLDS
+    }
+    qualifying_distances = distances[distances < FOSSIL_ANALOGUE_THRESHOLDS[-1][1]]
+    best = qualifying_distances.nsmallest(max(1, min(request.limit, 25)))
     metadata = (
         df[df["sampleid"].isin(best.index)]
         .drop_duplicates("sampleid")
@@ -672,9 +678,8 @@ def fossil_modern_analogues(request: FossilAnalogueRequest):
 
     return {
         "candidate_count": int(len(matrix)),
-        "category_counts": {category: sum(fossil_analogue_class(float(value)) == category for value in distances)
-                            for category in ("excellent", "very_good", "good", "possible", "poor")},
-        "good_or_better_count": int((distances <= 0.45).sum()),
+        "category_counts": category_counts,
+        "good_or_better_count": category_counts["good"],
         "threshold_reference": "Booth et al. (2025); thresholds supplied by project collaborators",
         "excluded_candidate_count": int(len(candidate_ids) - len(matrix)),
         "method": "Bray-Curtis dissimilarity after taxonomic harmonization and normalization of full modern assemblages and mapped fossil TEAM taxa",

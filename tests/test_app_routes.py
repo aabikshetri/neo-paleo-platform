@@ -27,6 +27,7 @@ EXPECTED_ROUTES = {
     ("POST", "/taxa/sample-profiles"),
     ("POST", "/calibration/quality"),
     ("POST", "/calibration/modern-analogues"),
+    ("POST", "/calibration/fossil-modern-analogues"),
     ("POST", "/calibration/nmds"),
     ("POST", "/jobs/nmds"),
     ("POST", "/jobs/modern-analogues"),
